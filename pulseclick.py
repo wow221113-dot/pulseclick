@@ -4,15 +4,21 @@ PulseClick - a modern auto clicker  (Windows / macOS / Linux-X11)
 Run:      python pulseclick.py        (needs: pip install -r requirements.txt)
 Hotkeys:  F6 = start / stop      Esc = cancel and reset
 """
+import json
+import os
 import platform
 import queue
 import random
+import shutil
+import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 try:
     import tkinter as tk
+    from tkinter import messagebox
     import customtkinter as ctk
     from pynput import keyboard
     from pynput.mouse import Button, Controller as Mouse
@@ -56,6 +62,77 @@ def bolt(parent, size, bg):
     return c
 
 
+CONFIG_FILE = Path.home() / ".pulseclick.json"
+
+
+def load_settings():
+    try:
+        return json.loads(CONFIG_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def save_settings(data):
+    try:
+        CONFIG_FILE.write_text(json.dumps(data))
+    except Exception:
+        pass
+
+
+def _ps_quote(text):
+    return "'" + text.replace("'", "''") + "'"
+
+
+def create_desktop_shortcut():
+    """Put a PulseClick launcher on the Desktop. Returns a message, raises on failure."""
+    system = platform.system()
+    frozen = getattr(sys, "frozen", False)           # True when running the packaged .exe
+    cmd = [sys.executable] if frozen else [sys.executable, os.path.abspath(__file__)]
+    workdir = os.path.dirname(cmd[-1])
+
+    if system == "Windows":
+        if frozen:
+            # Copy the exe to a permanent place so deleting the download won't break the shortcut.
+            home = os.path.join(os.environ.get("LOCALAPPDATA", str(Path.home())), "PulseClick")
+            os.makedirs(home, exist_ok=True)
+            dest = os.path.join(home, "PulseClick.exe")
+            if os.path.normcase(os.path.abspath(sys.executable)) != os.path.normcase(dest):
+                shutil.copy2(sys.executable, dest)
+            target, args, workdir = dest, "", home
+        else:
+            pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+            target = pyw if os.path.exists(pyw) else sys.executable
+            args = f'"{cmd[-1]}"'
+        ps = ("$d=[Environment]::GetFolderPath('Desktop');"
+              "$s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'PulseClick.lnk'));"
+              f"$s.TargetPath={_ps_quote(target)};$s.Arguments={_ps_quote(args)};"
+              f"$s.WorkingDirectory={_ps_quote(workdir)};$s.IconLocation={_ps_quote(target)};$s.Save()")
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                       check=True, timeout=20, creationflags=0x08000000)  # no console flash
+        return "Shortcut added to your Desktop."
+
+    desktop = Path.home() / "Desktop"
+    try:
+        out = subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True, text=True,
+                             timeout=5).stdout.strip()
+        if out:
+            desktop = Path(out)
+    except Exception:
+        pass
+    if not desktop.is_dir():
+        raise RuntimeError("Desktop folder not found")
+    quoted = " ".join(f'"{c}"' for c in cmd)
+    if system == "Darwin":
+        target = desktop / "PulseClick.command"
+        target.write_text(f'#!/bin/bash\ncd "{workdir}"\n{quoted}\n')
+    else:
+        target = desktop / "PulseClick.desktop"
+        target.write_text("[Desktop Entry]\nType=Application\nName=PulseClick\n"
+                          f"Exec={quoted}\nPath={workdir}\nTerminal=false\n")
+    target.chmod(0o755)
+    return "Shortcut added to your Desktop."
+
+
 ctk.set_appearance_mode("dark")
 
 
@@ -70,6 +147,7 @@ class PulseClick(ctk.CTk):
         self.events = queue.Queue()   # worker / hotkey threads -> UI thread
         self.running = self.counting = self._closing = False
         self.session = self._cd_id = 0
+        self.active_cfg = None        # settings of the running session (live-adjustable)
         self.clicks = self._last_clicks = 0
         self._last_t = time.time()
 
@@ -144,9 +222,29 @@ class PulseClick(ctk.CTk):
         self.intro_bar.pack(pady=(34, 14))
         self.intro_btn = ctk.CTkButton(self.intro, text="Loading...", width=300, height=48,
                                        corner_radius=24, font=f(15, True), fg_color=CARD2,
-                                       state="disabled", command=self.intro.destroy)
+                                       state="disabled", command=self._enter)
         self.intro_btn.pack()
         self._intro_step(0)
+
+    def _enter(self):
+        self.intro.destroy()
+        self.after(500, self._first_run)
+
+    def _first_run(self):
+        """Once, offer to put a shortcut on the Desktop."""
+        data = load_settings()
+        if data.get("asked_shortcut") or self._closing:
+            return
+        data["asked_shortcut"] = True
+        save_settings(data)
+        if messagebox.askyesno("PulseClick", "Add a PulseClick shortcut to your Desktop?"):
+            self.add_to_desktop()
+
+    def add_to_desktop(self):
+        try:
+            self._hint(create_desktop_shortcut(), error=False)
+        except Exception as exc:
+            self._hint(f"Couldn't create shortcut: {exc}")
 
     def _intro_step(self, v):
         if self._closing or not self.intro.winfo_exists():
@@ -172,6 +270,7 @@ class PulseClick(ctk.CTk):
         e = ctk.CTkEntry(fr, width=82, height=40, justify="center", fg_color=CARD2,
                          border_width=0, font=f(16, True), text_color=TEXT)
         e.insert(0, default)
+        e.bind("<KeyRelease>", self._on_fields)
         e.pack()
         ctk.CTkLabel(fr, text=label, font=f(10), text_color=MUTED).pack(pady=(2, 0))
         return e
@@ -219,7 +318,21 @@ class PulseClick(ctk.CTk):
                                            scrollbar_button_hover_color=ACCENT)
         self.body.pack(padx=14, pady=0, fill="both", expand=True)
 
-        c = self._card("Click interval")
+        c = self._card("Speed")
+        top = ctk.CTkFrame(c, fg_color="transparent")
+        top.pack(padx=18, fill="x")
+        ctk.CTkLabel(top, text="Clicks per second", text_color=TEXT, font=f(12)).pack(side="left")
+        self.speed_lbl = ctk.CTkLabel(top, text="10 / sec", text_color=ACCENT, font=f(14, True))
+        self.speed_lbl.pack(side="right")
+        self.speed = ctk.CTkSlider(c, from_=1, to=100, number_of_steps=99, progress_color=ACCENT,
+                                   button_color=ACCENT, button_hover_color=ACCENT_HOVER,
+                                   fg_color=CARD2, command=self._on_speed)
+        self.speed.set(10)
+        self.speed.pack(padx=18, pady=(8, 4), fill="x")
+        ctk.CTkLabel(c, text="Drag any time - changes apply instantly, even while clicking.",
+                     font=f(10), text_color=MUTED).pack(pady=(0, 12))
+
+        c = self._card("Precise interval")
         row = ctk.CTkFrame(c, fg_color="transparent")
         row.pack(padx=12, pady=(0, 14))
         self.e_min = self._entry(row, "min", "0")
@@ -248,9 +361,17 @@ class PulseClick(ctk.CTk):
         self.jitter = ctk.CTkSlider(c, from_=0, to=50, number_of_steps=50, progress_color=ACCENT,
                                     button_color=ACCENT, button_hover_color=ACCENT_HOVER,
                                     fg_color=CARD2,
-                                    command=lambda v: self.jit_lbl.configure(text=f"{int(v)}%"))
+                                    command=self._on_jitter)
         self.jitter.set(0)
         self.jitter.pack(padx=18, pady=(6, 14), fill="x")
+
+        c = self._card("Window")
+        self.topmost = ctk.CTkSwitch(c, text="Keep window on top", font=f(12), text_color=TEXT,
+                                     progress_color=ACCENT, command=self._on_top)
+        self.topmost.pack(anchor="w", padx=18)
+        ctk.CTkButton(c, text="Add shortcut to Desktop", height=36, corner_radius=18,
+                      font=f(12, True), fg_color=CARD2, hover_color="#26264A",
+                      command=self.add_to_desktop).pack(padx=18, pady=(10, 14), fill="x")
 
     def _stat(self, parent, label, value, pad):
         fr = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=18)
@@ -308,6 +429,51 @@ class PulseClick(ctk.CTk):
                     button={"Left": Button.left, "Middle": Button.middle,
                             "Right": Button.right}[self.s_btn.get()])
 
+    def _show_speed(self, interval):
+        cps = 1.0 / interval
+        self.speed_lbl.configure(text=(f"{cps:.0f} / sec" if cps >= 10 else
+                                       f"{cps:.1f} / sec" if cps >= 1 else f"every {interval:.1f}s"))
+
+    def _on_speed(self, value):
+        """Slider -> interval fields + running session."""
+        interval = 1.0 / max(float(value), 1.0)
+        mins = int(interval // 60)
+        rem = interval - mins * 60
+        secs = int(rem)
+        ms = round((rem - secs) * 1000)
+        if ms >= 1000:
+            ms, secs = ms - 1000, secs + 1
+        for entry, val in zip((self.e_min, self.e_sec, self.e_ms), (mins, secs, ms)):
+            entry.delete(0, "end")
+            entry.insert(0, str(val))
+        self._show_speed(interval)
+        if self.active_cfg is not None:
+            self.active_cfg["interval"] = interval
+
+    def _on_fields(self, _event=None):
+        """Typing in the interval fields -> slider + running session."""
+        parts = [self._parse(e) for e in (self.e_min, self.e_sec, self.e_ms)]
+        if None in parts:
+            return
+        interval = parts[0] * 60 + parts[1] + parts[2] / 1000
+        if interval <= 0:
+            return
+        self.speed.set(min(max(1.0 / interval, 1.0), 100.0))
+        self._show_speed(interval)
+        if self.active_cfg is not None:
+            self.active_cfg["interval"] = interval
+
+    def _on_jitter(self, value):
+        self.jit_lbl.configure(text=f"{int(value)}%")
+        if self.active_cfg is not None:
+            self.active_cfg["jitter"] = value / 100
+
+    def _on_top(self):
+        try:
+            self.attributes("-topmost", bool(self.topmost.get()))
+        except Exception:
+            pass
+
     def toggle(self):                 # F6
         if self.running or self.counting:
             self.stop()
@@ -349,6 +515,7 @@ class PulseClick(ctk.CTk):
         self.session += 1
         sid = self.session
         self.clicks = self._last_clicks = 0
+        self.active_cfg = cfg
         self.running = True
         self._set_cancel(True)
         self.badge.configure(text="CLICKING", text_color=GREEN)
@@ -360,6 +527,7 @@ class PulseClick(ctk.CTk):
         self.running = self.counting = False
         self.session += 1
         self._cd_id += 1
+        self.active_cfg = None
         self._reset_ui()
 
     def cancel(self):
@@ -389,10 +557,13 @@ class PulseClick(ctk.CTk):
                 if cfg["limit"] and self.clicks >= cfg["limit"]:
                     self.events.put(("done", sid))
                     return
-                delay = cfg["interval"] * (1 + random.uniform(-cfg["jitter"], cfg["jitter"]))
-                end = time.perf_counter() + max(delay, 0.001)
-                while self.running and self.session == sid and time.perf_counter() < end:
-                    time.sleep(min(0.005, max(0.0, end - time.perf_counter())))
+                last = time.perf_counter()
+                factor = 1 + random.uniform(-cfg["jitter"], cfg["jitter"])
+                while self.running and self.session == sid:
+                    remaining = last + max(cfg["interval"] * factor, 0.001) - time.perf_counter()
+                    if remaining <= 0:      # cfg["interval"] is re-read each tick = live speed
+                        break
+                    time.sleep(min(0.005, remaining))
         except Exception as exc:
             self.events.put(("error", sid, str(exc)))
 
@@ -408,6 +579,7 @@ class PulseClick(ctk.CTk):
                     self.cancel()
                 elif ev[0] == "done" and ev[1] == self.session:
                     self.running = False
+                    self.active_cfg = None
                     self._reset_ui()
                 elif ev[0] == "error" and ev[1] == self.session:
                     self.stop()

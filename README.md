@@ -3,12 +3,13 @@
 A modern, good-looking auto clicker for the desktop, built with Python.
 
 ## Features
-- Millisecond-precision click interval
+- **Speed slider (1-100 clicks/sec)** you can drag while it is clicking, plus a millisecond-precise interval
 - Left / middle / right button, single or double click
 - Repeat until stopped, or a fixed number of clicks
 - Human mode: randomised delay variation
 - Hotkeys: **F6** start / stop, **Esc** cancel and reset (also a Cancel button)
 - Live click counter and clicks-per-second
+- One-click **Desktop shortcut** (offered on first launch) and a *keep window on top* switch
 
 ## Easiest way to run
 
