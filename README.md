@@ -3,7 +3,7 @@
 A modern, good-looking auto clicker for the desktop, built with Python.
 
 ## Features
-- **Speed slider (1-100 clicks/sec)** you can drag while it is clicking, plus a millisecond-precise interval
+- **Speed control** pinned at the top: slider (0.5 to 200 clicks/sec) + Slow / Normal / Fast / Turbo presets. Change it while clicking and it applies instantly. Millisecond-precise interval boxes too
 - Left / middle / right button, single or double click
 - Repeat until stopped, or a fixed number of clicks
 - Human mode: randomised delay variation
@@ -15,7 +15,7 @@ A modern, good-looking auto clicker for the desktop, built with Python.
 
 | System  | Do this |
 |---------|---------|
-| Windows | Download `PulseClick.exe` from [Releases](../../releases), or install Python and double-click `run.bat` |
+| Windows | Download `PulseClick.exe` from [Releases](../../releases), or install Python and double-click `run.bat` (it also puts a PulseClick icon on your Desktop) |
 | macOS   | Install Python from python.org, then in Terminal: `bash run.sh` |
 | Linux   | `sudo apt install python3-tk python3-venv` then `bash run.sh` |
 
@@ -41,3 +41,7 @@ python pulseclick.py
 
 ## Disclaimer
 Some games and apps prohibit auto clickers. Use responsibly.
+
+## Files you need together
+`pulseclick.py`, `icon.ico`, `icon.png`, `requirements.txt`, `run.bat`, `run.sh` (plus `.github/workflows/build.yml` for the .exe build).
+The icon files must sit next to `pulseclick.py`.

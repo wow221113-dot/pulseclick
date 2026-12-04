@@ -7,7 +7,12 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-if not exist .venv python -m venv .venv
+set FIRST=0
+if not exist .venv (
+  python -m venv .venv
+  set FIRST=1
+)
 call .venv\Scripts\activate
 pip install -q -r requirements.txt
-python pulseclick.py
+if "%FIRST%"=="1" python pulseclick.py --shortcut
+start "" pythonw pulseclick.py

@@ -5,6 +5,7 @@ Run:      python pulseclick.py        (needs: pip install -r requirements.txt)
 Hotkeys:  F6 = start / stop      Esc = cancel and reset
 """
 import json
+import math
 import os
 import platform
 import queue
@@ -62,6 +63,32 @@ def bolt(parent, size, bg):
     return c
 
 
+VERSION = "1.2.0"
+MIN_CPS, MAX_CPS = 0.5, 200.0     # slider range, clicks per second (logarithmic)
+
+
+def t_to_cps(t):
+    return MIN_CPS * (MAX_CPS / MIN_CPS) ** (t / 100.0)
+
+
+def cps_to_t(cps):
+    cps = min(max(cps, MIN_CPS), MAX_CPS)
+    return 100.0 * math.log(cps / MIN_CPS) / math.log(MAX_CPS / MIN_CPS)
+
+
+def resource(name):
+    """Path of a bundled file, both from source and inside the packaged .exe."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+if platform.system() == "Windows":   # own taskbar identity, so our icon shows (not Python's)
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("pulseclick.autoclicker")
+    except Exception:
+        pass
+
 CONFIG_FILE = Path.home() / ".pulseclick.json"
 
 
@@ -99,14 +126,17 @@ def create_desktop_shortcut():
             if os.path.normcase(os.path.abspath(sys.executable)) != os.path.normcase(dest):
                 shutil.copy2(sys.executable, dest)
             target, args, workdir = dest, "", home
+            icon = dest + ",0"                       # icon embedded in the exe
         else:
             pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
             target = pyw if os.path.exists(pyw) else sys.executable
             args = f'"{cmd[-1]}"'
+            ico = resource("icon.ico")
+            icon = (ico if os.path.exists(ico) else target) + ",0"
         ps = ("$d=[Environment]::GetFolderPath('Desktop');"
               "$s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'PulseClick.lnk'));"
               f"$s.TargetPath={_ps_quote(target)};$s.Arguments={_ps_quote(args)};"
-              f"$s.WorkingDirectory={_ps_quote(workdir)};$s.IconLocation={_ps_quote(target)};$s.Save()")
+              f"$s.WorkingDirectory={_ps_quote(workdir)};$s.IconLocation={_ps_quote(icon)};$s.Save()")
         subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
                        check=True, timeout=20, creationflags=0x08000000)  # no console flash
         return "Shortcut added to your Desktop."
@@ -128,7 +158,7 @@ def create_desktop_shortcut():
     else:
         target = desktop / "PulseClick.desktop"
         target.write_text("[Desktop Entry]\nType=Application\nName=PulseClick\n"
-                          f"Exec={quoted}\nPath={workdir}\nTerminal=false\n")
+                          f"Exec={quoted}\nPath={workdir}\nIcon={resource('icon.png')}\nTerminal=false\n")
     target.chmod(0o755)
     return "Shortcut added to your Desktop."
 
@@ -142,6 +172,7 @@ class PulseClick(ctk.CTk):
         self.title("PulseClick")
         self.configure(fg_color=BG)
         self._fit_window()
+        self.after(350, self._set_icon)
         self._set_alpha(0.0)
 
         self.events = queue.Queue()   # worker / hotkey threads -> UI thread
@@ -183,6 +214,16 @@ class PulseClick(ctk.CTk):
         self.geometry(f"460x{h}")
         self.minsize(460, 520)
         self.resizable(False, True)
+
+    def _set_icon(self):
+        try:
+            if platform.system() == "Windows":
+                self.iconbitmap(resource("icon.ico"))
+            else:
+                self._icon_img = tk.PhotoImage(file=resource("icon.png"))
+                self.iconphoto(True, self._icon_img)
+        except Exception:
+            pass
 
     def _set_alpha(self, a):
         try:  # some Linux window managers don't support transparency
@@ -235,16 +276,21 @@ class PulseClick(ctk.CTk):
         data = load_settings()
         if data.get("asked_shortcut") or self._closing:
             return
-        data["asked_shortcut"] = True
-        save_settings(data)
         if messagebox.askyesno("PulseClick", "Add a PulseClick shortcut to your Desktop?"):
             self.add_to_desktop()
+        else:
+            data["asked_shortcut"] = True
+            save_settings(data)
 
     def add_to_desktop(self):
         try:
             self._hint(create_desktop_shortcut(), error=False)
         except Exception as exc:
             self._hint(f"Couldn't create shortcut: {exc}")
+            return
+        data = load_settings()
+        data["asked_shortcut"] = True
+        save_settings(data)
 
     def _intro_step(self, v):
         if self._closing or not self.intro.winfo_exists():
@@ -288,9 +334,31 @@ class PulseClick(ctk.CTk):
         head.pack(padx=24, pady=(18, 4), fill="x", side="top")
         bolt(head, 26, BG).pack(side="left", padx=(0, 8))
         ctk.CTkLabel(head, text="PulseClick", font=f(22, True), text_color=TEXT).pack(side="left")
+        ctk.CTkLabel(head, text=f"v{VERSION}", font=f(10), text_color=MUTED).pack(
+            side="left", padx=(8, 0), pady=(8, 0))
         self.badge = ctk.CTkLabel(head, text="IDLE", font=f(11, True), text_color=MUTED,
                                   fg_color=CARD, corner_radius=12, width=104, height=26)
         self.badge.pack(side="right")
+
+        # ---- SPEED: pinned under the header so it is always visible ----
+        sp = ctk.CTkFrame(self, fg_color=CARD, corner_radius=18)
+        sp.pack(padx=22, pady=(4, 6), fill="x", side="top")
+        top = ctk.CTkFrame(sp, fg_color="transparent")
+        top.pack(padx=18, pady=(12, 0), fill="x")
+        ctk.CTkLabel(top, text="SPEED", font=f(10, True), text_color=MUTED).pack(side="left")
+        self.speed_lbl = ctk.CTkLabel(top, text="10 / sec", text_color=ACCENT, font=f(20, True))
+        self.speed_lbl.pack(side="right")
+        self.speed = ctk.CTkSlider(sp, from_=0, to=100, number_of_steps=200, progress_color=ACCENT,
+                                   button_color=ACCENT, button_hover_color=ACCENT_HOVER,
+                                   fg_color=CARD2, command=self._on_speed)
+        self.speed.set(cps_to_t(10))
+        self.speed.pack(padx=18, pady=(6, 8), fill="x")
+        row = ctk.CTkFrame(sp, fg_color="transparent")
+        row.pack(padx=14, pady=(0, 12), fill="x")
+        for name, cps in (("Slow", 2), ("Normal", 10), ("Fast", 30), ("Turbo", 100)):
+            ctk.CTkButton(row, text=name, width=60, height=28, corner_radius=14, font=f(11, True),
+                          fg_color=CARD2, hover_color="#26264A",
+                          command=lambda c=cps: self._preset(c)).pack(side="left", expand=True, padx=3)
 
         foot = ctk.CTkFrame(self, fg_color="transparent")
         foot.pack(padx=22, pady=(4, 12), fill="x", side="bottom")
@@ -312,25 +380,14 @@ class PulseClick(ctk.CTk):
         self.hint = ctk.CTkLabel(foot, text="", font=f(10), text_color=MUTED)
         self.hint.pack()
         self._default_hint()
+        ctk.CTkButton(foot, text="Add shortcut to Desktop", height=24, width=170,
+                      fg_color="transparent", hover_color=CARD2, text_color=ACCENT,
+                      font=f(11, True), command=self.add_to_desktop).pack(pady=(2, 0))
 
         self.body = ctk.CTkScrollableFrame(self, fg_color="transparent",
                                            scrollbar_button_color=CARD2,
                                            scrollbar_button_hover_color=ACCENT)
         self.body.pack(padx=14, pady=0, fill="both", expand=True)
-
-        c = self._card("Speed")
-        top = ctk.CTkFrame(c, fg_color="transparent")
-        top.pack(padx=18, fill="x")
-        ctk.CTkLabel(top, text="Clicks per second", text_color=TEXT, font=f(12)).pack(side="left")
-        self.speed_lbl = ctk.CTkLabel(top, text="10 / sec", text_color=ACCENT, font=f(14, True))
-        self.speed_lbl.pack(side="right")
-        self.speed = ctk.CTkSlider(c, from_=1, to=100, number_of_steps=99, progress_color=ACCENT,
-                                   button_color=ACCENT, button_hover_color=ACCENT_HOVER,
-                                   fg_color=CARD2, command=self._on_speed)
-        self.speed.set(10)
-        self.speed.pack(padx=18, pady=(8, 4), fill="x")
-        ctk.CTkLabel(c, text="Drag any time - changes apply instantly, even while clicking.",
-                     font=f(10), text_color=MUTED).pack(pady=(0, 12))
 
         c = self._card("Precise interval")
         row = ctk.CTkFrame(c, fg_color="transparent")
@@ -368,10 +425,7 @@ class PulseClick(ctk.CTk):
         c = self._card("Window")
         self.topmost = ctk.CTkSwitch(c, text="Keep window on top", font=f(12), text_color=TEXT,
                                      progress_color=ACCENT, command=self._on_top)
-        self.topmost.pack(anchor="w", padx=18)
-        ctk.CTkButton(c, text="Add shortcut to Desktop", height=36, corner_radius=18,
-                      font=f(12, True), fg_color=CARD2, hover_color="#26264A",
-                      command=self.add_to_desktop).pack(padx=18, pady=(10, 14), fill="x")
+        self.topmost.pack(anchor="w", padx=18, pady=(0, 14))
 
     def _stat(self, parent, label, value, pad):
         fr = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=18)
@@ -436,7 +490,9 @@ class PulseClick(ctk.CTk):
 
     def _on_speed(self, value):
         """Slider -> interval fields + running session."""
-        interval = 1.0 / max(float(value), 1.0)
+        cps = t_to_cps(float(value))
+        cps = max(round(cps) if cps >= 10 else round(cps, 1), MIN_CPS)
+        interval = 1.0 / cps
         mins = int(interval // 60)
         rem = interval - mins * 60
         secs = int(rem)
@@ -450,6 +506,10 @@ class PulseClick(ctk.CTk):
         if self.active_cfg is not None:
             self.active_cfg["interval"] = interval
 
+    def _preset(self, cps):
+        self.speed.set(cps_to_t(cps))
+        self._on_speed(self.speed.get())
+
     def _on_fields(self, _event=None):
         """Typing in the interval fields -> slider + running session."""
         parts = [self._parse(e) for e in (self.e_min, self.e_sec, self.e_ms)]
@@ -458,7 +518,7 @@ class PulseClick(ctk.CTk):
         interval = parts[0] * 60 + parts[1] + parts[2] / 1000
         if interval <= 0:
             return
-        self.speed.set(min(max(1.0 / interval, 1.0), 100.0))
+        self.speed.set(cps_to_t(1.0 / interval))
         self._show_speed(interval)
         if self.active_cfg is not None:
             self.active_cfg["interval"] = interval
@@ -606,4 +666,14 @@ class PulseClick(ctk.CTk):
 
 
 if __name__ == "__main__":
+    if "--shortcut" in sys.argv:
+        try:
+            print(create_desktop_shortcut())
+            _d = load_settings()
+            _d["asked_shortcut"] = True
+            save_settings(_d)
+        except Exception as exc:
+            print(f"Could not create shortcut: {exc}")
+            sys.exit(1)
+        sys.exit(0)
     PulseClick().mainloop()
