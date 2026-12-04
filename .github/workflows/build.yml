@@ -19,6 +19,9 @@ jobs:
       - run: pip install -r requirements.txt pyinstaller
       - run: >
           pyinstaller --noconsole --onefile --name PulseClick
+          --icon icon.ico
+          --add-data "icon.ico;."
+          --add-data "icon.png;."
           --collect-all customtkinter
           --hidden-import pynput.keyboard._win32
           --hidden-import pynput.mouse._win32
